@@ -15,6 +15,12 @@ Ubuntu/Debian ships `codec_opus_open_source.so` from the older `asterisk-13.7` b
    - When the first packet is lost or corrupted, `OPUS_GET_LAST_PACKET_DURATION` returns `0`, causing `opus_decode()` to fail with `invalid argument`. Added a 20 ms fallback (`sampling_rate / 50`) and strict output-buffer bounds clamping.
 4. **Graceful PLC fallback on corrupted/non-Opus frames:**
    - Instead of returning zero samples (`no samples for opustolin48`) and flooding `ERROR: corrupted stream`, falls back to native Opus PLC (`opus_decode(..., NULL, 0, ...)`) and logs at `ast_debug(1)`.
+5. **Heap buffer overflow guard in `lintoopus_framein()`:**
+   - Validates `f->data.ptr`, `f->datalen`, and `pvt->samples + f->samples <= BUFFER_SAMPLES` before `memcpy()`.
+6. **Mono `slin` encoder safety (fixes `stereo=1` out-of-bounds read):**
+   - Asterisk `slin` frames are always 1-channel mono; previously, offering `stereo=1` in SDP created a 2-channel Opus encoder that read past `opvt->buf` and corrupted audio.
+7. **Null-pointer guard on decoder init failure & per-rate output buffer bounds:**
+   - Only sets `opvt->inited = 1` after `opus_decoder_construct()` succeeds, and uses `pvt->t->buffer_samples` (exact per-sample-rate capacity for 8/12/16/24/48 kHz).
 
 ## Build & Install (Ubuntu / Debian)
 
