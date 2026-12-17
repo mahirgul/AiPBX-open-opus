@@ -129,8 +129,9 @@ static int opus_encoder_construct(struct ast_trans_pvt *pvt, int sampling_rate)
 
 	opvt->opus = opus_encoder_create(sampling_rate, channels, application, &status);
 
-	if (status != OPUS_OK) {
+	if (status != OPUS_OK || !opvt->opus) {
 		ast_log(LOG_ERROR, "Error creating the Opus encoder: %s\n", opus_strerror(status));
+		opvt->opus = NULL;
 		return -1;
 	}
 
@@ -143,13 +144,28 @@ static int opus_encoder_construct(struct ast_trans_pvt *pvt, int sampling_rate)
 	} else if (sampling_rate <= 24000 || maxplayrate <= 24000) {
 		status = opus_encoder_ctl(opvt->opus, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_SUPERWIDEBAND));
 	} /* else we use the default: OPUS_BANDWIDTH_FULLBAND */
+	if (status != OPUS_OK) {
+		ast_log(LOG_WARNING, "Failed to set Opus encoder max bandwidth: %s\n", opus_strerror(status));
+	}
 
 	if (bitrate >= 500 && bitrate <= 512000 && bitrate != 510000) {
 		status = opus_encoder_ctl(opvt->opus, OPUS_SET_BITRATE(bitrate));
+		if (status != OPUS_OK) {
+			ast_log(LOG_WARNING, "Failed to set Opus encoder bitrate (%d): %s\n", (int) bitrate, opus_strerror(status));
+		}
 	} /* else we use the default: OPUS_AUTO */
 	status = opus_encoder_ctl(opvt->opus, OPUS_SET_VBR(vbr));
+	if (status != OPUS_OK) {
+		ast_log(LOG_WARNING, "Failed to set Opus encoder VBR (%d): %s\n", (int) vbr, opus_strerror(status));
+	}
 	status = opus_encoder_ctl(opvt->opus, OPUS_SET_INBAND_FEC(fec));
+	if (status != OPUS_OK) {
+		ast_log(LOG_WARNING, "Failed to set Opus encoder FEC (%d): %s\n", (int) fec, opus_strerror(status));
+	}
 	status = opus_encoder_ctl(opvt->opus, OPUS_SET_DTX(dtx));
+	if (status != OPUS_OK) {
+		ast_log(LOG_WARNING, "Failed to set Opus encoder DTX (%d): %s\n", (int) dtx, opus_strerror(status));
+	}
 
 	opvt->sampling_rate = sampling_rate;
 	opvt->multiplier = 48000 / sampling_rate;
@@ -169,14 +185,17 @@ static int opus_decoder_construct(struct ast_trans_pvt *pvt, struct ast_frame *f
 	/* struct opus_attr *attr = ast_format_get_attribute_data(f->subclass.format); */
 	int error = 0;
 
+	(void) f;
+
 	opvt->sampling_rate = pvt->t->dst_codec.sample_rate;
 	opvt->multiplier = 48000 / opvt->sampling_rate;
 	opvt->channels = /* attr ? attr->spropstereo + 1 :*/ 1; /* FIXME */
 
 	opvt->opus = opus_decoder_create(opvt->sampling_rate, opvt->channels, &error);
 
-	if (error != OPUS_OK) {
+	if (error != OPUS_OK || !opvt->opus) {
 		ast_log(LOG_ERROR, "Error creating the Opus decoder: %s\n", opus_strerror(error));
+		opvt->opus = NULL;
 		return -1;
 	}
 
@@ -212,10 +231,11 @@ static int lintoopus_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 	if (!f->data.ptr || f->datalen <= 0 || f->samples <= 0) {
 		return 0;
 	}
-	if (pvt->samples < 0 || pvt->samples + f->samples > BUFFER_SAMPLES ||
-		f->datalen > (int) ((BUFFER_SAMPLES - pvt->samples) * sizeof(int16_t))) {
-		ast_log(LOG_WARNING, "Opus encoder input buffer full (%d + %d > %d), dropping frame\n",
-			pvt->samples, f->samples, BUFFER_SAMPLES);
+	if (pvt->samples < 0 || pvt->samples > BUFFER_SAMPLES ||
+		f->samples > BUFFER_SAMPLES - pvt->samples ||
+		f->datalen != (int) ((size_t) f->samples * sizeof(int16_t))) {
+		ast_log(LOG_WARNING, "Opus encoder input buffer overflow or invalid frame (%d + %d > %d, datalen=%d), dropping frame\n",
+			pvt->samples, f->samples, BUFFER_SAMPLES, f->datalen);
 		return 0;
 	}
 
@@ -262,8 +282,8 @@ static struct ast_frame *lintoopus_frameout(struct ast_trans_pvt *pvt)
 	}
 
 	/* Move the data at the end of the buffer to the front */
-	if (samples) {
-		memmove(opvt->buf, opvt->buf + samples, pvt->samples * 2);
+	if (samples && pvt->samples > 0) {
+		memmove(opvt->buf, opvt->buf + samples, (size_t) pvt->samples * sizeof(int16_t));
 	}
 
 	return result;
@@ -272,6 +292,7 @@ static struct ast_frame *lintoopus_frameout(struct ast_trans_pvt *pvt)
 static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 {
 	struct opus_coder_pvt *opvt = pvt->pvt;
+	const int frame_lost = (f->datalen <= 0 || !f->data.ptr);
 	int decode_fec;
 	int frame_size;
 	opus_int16 *dst;
@@ -279,9 +300,9 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 	unsigned char *src;
 	int status;
 
-	if (!opvt->inited && f->datalen == 0) {
+	if (!opvt->inited && frame_lost) {
 		return 0; /* we cannot start without data */
-	} else if (!opvt->inited) { /* 0 < f->datalen */
+	} else if (!opvt->inited) { /* !frame_lost */
 		status = opus_decoder_construct(pvt, f);
 		if (status) {
 			return status;
@@ -352,7 +373,7 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 	} while (0)
 
 	/* Case 1 and 2 */
-	if (f->datalen == 0 && opvt->previous_lost) {
+	if (frame_lost && opvt->previous_lost) {
 		decode_fec = 0; /* = do PLC */
 		SAFE_LAST_DURATION(opvt, pvt, frame_size);
 		if (frame_size <= 0) {
@@ -369,12 +390,12 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 			pvt->samples += status;
 			pvt->datalen += status * opvt->channels * sizeof(int16_t);
 		}
-		opvt->previous_lost = (f->datalen == 0 || status < 0);
+		opvt->previous_lost = (frame_lost || status < 0);
 		return 0;
 	}
 
 	/* Case 3 */
-	if (f->datalen == 0 && !decode_fec) { /* !opvt->previous_lost */
+	if (frame_lost && !decode_fec) { /* !opvt->previous_lost */
 		decode_fec = 0;
 		SAFE_LAST_DURATION(opvt, pvt, frame_size);
 		if (frame_size <= 0) {
@@ -382,7 +403,7 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 			return 0;
 		}
 		dst = pvt->outbuf.i16 + (pvt->samples * opvt->channels);
-		len = f->datalen;
+		len = 0;
 		src = NULL;
 		status = opus_decode(opvt->opus, src, len, dst, frame_size, decode_fec);
 		if (status < 0) {
@@ -391,18 +412,18 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 			pvt->samples += status;
 			pvt->datalen += status * opvt->channels * sizeof(int16_t);
 		}
-		opvt->previous_lost = (f->datalen == 0 || status < 0);
+		opvt->previous_lost = (frame_lost || status < 0);
 		return 0;
 	}
 
 	/* Case 4 */
-	if (f->datalen == 0) { /* decode_fec && !opvt->previous_lost */
+	if (frame_lost) { /* decode_fec && !opvt->previous_lost */
 		opvt->previous_lost = 1;
 		return 0;
 	}
 
 	/* Case 5 and 6 */
-	if (!opvt->previous_lost) { /* 0 < f->datalen */
+	if (!opvt->previous_lost) { /* !frame_lost */
 		int remaining = max_out_samples - pvt->samples;
 		decode_fec = 0;
 		frame_size = BUFFER_SAMPLES / opvt->multiplier; /* parse everything */
@@ -543,7 +564,8 @@ static void opustolin_destroy(struct ast_trans_pvt *arg)
 
 static char *handle_cli_opus_show(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
 {
-	struct codec_usage copy;
+	int encoders;
+	int decoders;
 
 	switch (cmd) {
 	case CLI_INIT:
@@ -560,9 +582,10 @@ static char *handle_cli_opus_show(struct ast_cli_entry *e, int cmd, struct ast_c
 		return CLI_SHOWUSAGE;
 	}
 
-	copy = usage;
+	encoders = ast_atomic_fetchadd_int(&usage.encoders, 0);
+	decoders = ast_atomic_fetchadd_int(&usage.decoders, 0);
 
-	ast_cli(a->fd, "%d/%d encoders/decoders are in use.\n", copy.encoders, copy.decoders);
+	ast_cli(a->fd, "%d/%d encoders/decoders are in use.\n", encoders, decoders);
 
 	return CLI_SUCCESS;
 }
@@ -828,51 +851,77 @@ static int reload(void)
 	return AST_MODULE_LOAD_SUCCESS;
 }
 
+static struct ast_translator * const opus_translators[] = {
+	&opustolin,
+	&lintoopus,
+	&opustolin12,
+	&lin12toopus,
+	&opustolin16,
+	&lin16toopus,
+	&opustolin24,
+	&lin24toopus,
+	&opustolin48,
+	&lin48toopus,
+};
+
 static int unload_module(void)
 {
-	int res;
-
-	opus_codec->samples_count = opus_samples_previous;
-	ao2_ref(opus_codec, -1);
-
-	res = ast_unregister_translator(&opustolin);
-	res |= ast_unregister_translator(&lintoopus);
-	res |= ast_unregister_translator(&opustolin12);
-	res |= ast_unregister_translator(&lin12toopus);
-	res |= ast_unregister_translator(&opustolin16);
-	res |= ast_unregister_translator(&lin16toopus);
-	res |= ast_unregister_translator(&opustolin24);
-	res |= ast_unregister_translator(&lin24toopus);
-	res |= ast_unregister_translator(&opustolin48);
-	res |= ast_unregister_translator(&lin48toopus);
+	int res = 0;
+	size_t i;
 
 	ast_cli_unregister_multiple(cli, ARRAY_LEN(cli));
+
+	for (i = 0; i < ARRAY_LEN(opus_translators); i++) {
+		res |= ast_unregister_translator(opus_translators[i]);
+	}
+
+	if (opus_codec) {
+		opus_codec->samples_count = opus_samples_previous;
+		ao2_ref(opus_codec, -1);
+		opus_codec = NULL;
+	}
 
 	return res;
 }
 
 static int load_module(void)
 {
-	int res;
+	size_t i;
+	size_t registered = 0;
 
 	opus_codec = ast_codec_get("opus", AST_MEDIA_TYPE_AUDIO, 48000);
+	if (!opus_codec) {
+		ast_log(LOG_ERROR, "Failed to look up Opus codec descriptor\n");
+		return AST_MODULE_LOAD_DECLINE;
+	}
 	opus_samples_previous = opus_codec->samples_count;
 	opus_codec->samples_count = opus_samples;
 
-	res = ast_register_translator(&opustolin);
-	res |= ast_register_translator(&lintoopus);
-	res |= ast_register_translator(&opustolin12);
-	res |= ast_register_translator(&lin12toopus);
-	res |= ast_register_translator(&opustolin16);
-	res |= ast_register_translator(&lin16toopus);
-	res |= ast_register_translator(&opustolin24);
-	res |= ast_register_translator(&lin24toopus);
-	res |= ast_register_translator(&opustolin48);
-	res |= ast_register_translator(&lin48toopus);
+	for (i = 0; i < ARRAY_LEN(opus_translators); i++) {
+		if (ast_register_translator(opus_translators[i])) {
+			ast_log(LOG_ERROR, "Failed to register translator '%s'\n", opus_translators[i]->name);
+			goto rollback;
+		}
+		registered++;
+	}
 
-	ast_cli_register_multiple(cli, ARRAY_LEN(cli));
+	if (ast_cli_register_multiple(cli, ARRAY_LEN(cli))) {
+		ast_log(LOG_ERROR, "Failed to register Opus CLI commands\n");
+		goto rollback;
+	}
 
-	return res;
+	return AST_MODULE_LOAD_SUCCESS;
+
+rollback:
+	for (i = registered; i > 0; i--) {
+		ast_unregister_translator(opus_translators[i - 1]);
+	}
+	if (opus_codec) {
+		opus_codec->samples_count = opus_samples_previous;
+		ao2_ref(opus_codec, -1);
+		opus_codec = NULL;
+	}
+	return AST_MODULE_LOAD_DECLINE;
 }
 
 AST_MODULE_INFO(ASTERISK_GPL_KEY, AST_MODFLAG_DEFAULT, "Opus Coder/Decoder",
