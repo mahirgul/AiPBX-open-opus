@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build-and-test:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install build & test dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            git ca-certificates gcc make binutils libc6-dev asterisk-dev libopus-dev asterisk
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run ASan + UBSan unit tests
+        run: make test-asan
+      - name: Build module with -Werror and verify env CFLAGS safety
+        run: |
+          make clean
+          WERROR=-Werror make all
+          dyn="$(readelf -d codec_opus_open_source.so)"
+          grep -F 'BIND_NOW' <<<"$dyn" >/dev/null
+          readelf -l codec_opus_open_source.so | grep -F 'GNU_RELRO' >/dev/null
+          # Verify caller CFLAGS override does not drop mandatory Asterisk/hardening flags
+          make clean
+          CFLAGS="-O2" WERROR=-Werror make all
+      - name: Live Asterisk module load & unload smoke test
+        run: |
+          mod_dir="$(dirname "$(find /usr/lib -name codec_ulaw.so -print -quit)")"
+          install -m 0644 codec_opus_open_source.so "$mod_dir/codec_opus_open_source.so"
+          asterisk -U asterisk -C /etc/asterisk/asterisk.conf >/dev/null 2>&1 &
+          trap 'asterisk -rx "core stop now" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            asterisk -rx 'core waitfullybooted' >/dev/null 2>&1 && break
+            sleep 1
+          done
+          asterisk -rx 'module show like codec_opus_open_source' | grep -E '^codec_opus_open_source\.so[[:space:]].*[[:space:]]Running[[:space:]]'
+          asterisk -rx 'opus show' | grep -F 'encoders/decoders are in use'
+          asterisk -rx 'module unload codec_opus_open_source.so'
+          asterisk -rx 'module load codec_opus_open_source.so'
+          asterisk -rx 'module show like codec_opus_open_source' | grep -E '^codec_opus_open_source\.so[[:space:]].*[[:space:]]Running[[:space:]]'
