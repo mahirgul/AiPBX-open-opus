@@ -101,33 +101,31 @@ struct opus_coder_pvt {
 	int lost_run;
 };
 
-struct opus_attr {
-	int maxbitrate;
-	int maxplayrate;
-	int ptime;
-	int stereo;
-	int cbr;
-	int fec;
-	int dtx;
-	int spropmaxcapturerate; /* FIXME: not utilised, yet */
-	int spropstereo; /* FIXME: currently, we are just mono */
-	int maxptime;
-	void *data;
-};
+static int opus_attr_int(const struct ast_format *format, const char *name, int fallback)
+{
+	const int *val;
+
+	if (!format) {
+		return fallback;
+	}
+	val = ast_format_attribute_get(format, name);
+	return val ? *val : fallback;
+}
 
 /* Helper methods */
 static int opus_encoder_construct(struct ast_trans_pvt *pvt, int sampling_rate)
 {
 	struct opus_coder_pvt *opvt = pvt->pvt;
-	struct opus_attr *attr = pvt->explicit_dst ? ast_format_get_attribute_data(pvt->explicit_dst) : NULL;
-	const opus_int32 bitrate = attr ? attr->maxbitrate  : CODEC_OPUS_DEFAULT_BITRATE;
-	const int maxplayrate    = (attr && attr->maxplayrate > 0) ? attr->maxplayrate : CODEC_OPUS_DEFAULT_MAX_PLAYBACK_RATE;
+	const struct ast_format *fmt = pvt->explicit_dst;
+	const opus_int32 bitrate = opus_attr_int(fmt, CODEC_OPUS_ATTR_MAX_AVERAGE_BITRATE, CODEC_OPUS_DEFAULT_BITRATE);
+	const int raw_playrate   = opus_attr_int(fmt, CODEC_OPUS_ATTR_MAX_PLAYBACK_RATE, CODEC_OPUS_DEFAULT_MAX_PLAYBACK_RATE);
+	const int maxplayrate    = raw_playrate > 0 ? raw_playrate : CODEC_OPUS_DEFAULT_MAX_PLAYBACK_RATE;
 	/* Asterisk slin frames are always single-channel (mono). Creating a 2-channel
 	 * encoder when remote SDP offers stereo=1 reads past opvt->buf and halves pitch/speed. */
 	const int channels       = 1;
-	const opus_int32 vbr     = (attr && attr->cbr > 0) ? 0 : (CODEC_OPUS_DEFAULT_CBR > 0 ? 0 : 1);
-	const opus_int32 fec     = (attr && attr->fec > 0) ? 1 : (CODEC_OPUS_DEFAULT_FEC > 0 ? 1 : 0);
-	const opus_int32 dtx     = (attr && attr->dtx > 0) ? 1 : (CODEC_OPUS_DEFAULT_DTX > 0 ? 1 : 0);
+	const opus_int32 vbr     = opus_attr_int(fmt, CODEC_OPUS_ATTR_CBR, CODEC_OPUS_DEFAULT_CBR) > 0 ? 0 : 1;
+	const opus_int32 fec     = opus_attr_int(fmt, CODEC_OPUS_ATTR_FEC, CODEC_OPUS_DEFAULT_FEC) > 0 ? 1 : 0;
+	const opus_int32 dtx     = opus_attr_int(fmt, CODEC_OPUS_ATTR_DTX, CODEC_OPUS_DEFAULT_DTX) > 0 ? 1 : 0;
 	const int application    = OPUS_APPLICATION_VOIP;
 	int status = 0;
 
@@ -152,7 +150,7 @@ static int opus_encoder_construct(struct ast_trans_pvt *pvt, int sampling_rate)
 		ast_log(LOG_WARNING, "Failed to set Opus encoder max bandwidth: %s\n", opus_strerror(status));
 	}
 
-	if (bitrate >= 500 && bitrate <= 512000 && bitrate != 510000) {
+	if (bitrate >= 500 && bitrate <= 512000) {
 		status = opus_encoder_ctl(opvt->opus, OPUS_SET_BITRATE(bitrate));
 		if (status != OPUS_OK) {
 			ast_log(LOG_WARNING, "Failed to set Opus encoder bitrate (%d): %s\n", (int) bitrate, opus_strerror(status));
@@ -224,7 +222,7 @@ static int lintoopus_new(struct ast_trans_pvt *pvt)
 	if (opus_encoder_construct(pvt, pvt->t->src_codec.sample_rate)) {
 		return -1;
 	}
-	ast_atomic_fetchadd_int(&usage.translators, +1);
+	__atomic_fetch_add(&usage.translators, 1, __ATOMIC_SEQ_CST);
 
 	return 0;
 }
@@ -234,8 +232,9 @@ static int opustolin_new(struct ast_trans_pvt *pvt)
 	struct opus_coder_pvt *opvt = pvt->pvt;
 
 	opvt->previous_lost = 0; /* we are new and have not lost anything */
+	opvt->lost_run = 0;
 	opvt->inited = 0; /* we do not know the "sprop" values, yet */
-	ast_atomic_fetchadd_int(&usage.translators, +1);
+	__atomic_fetch_add(&usage.translators, 1, __ATOMIC_SEQ_CST);
 
 	return 0;
 }
@@ -334,10 +333,10 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 	 * status can change any time (SDP re-negotiation), we save again and again.
 	 */
 	if (f->subclass.format) {
-		struct opus_attr *attr = ast_format_get_attribute_data(f->subclass.format);
+		const int *fec_attr = ast_format_attribute_get(f->subclass.format, CODEC_OPUS_ATTR_FEC);
 
-		if (attr) {
-			opvt->decode_fec_incoming = (attr->fec > 0) ? 1 : 0;
+		if (fec_attr) {
+			opvt->decode_fec_incoming = (*fec_attr > 0) ? 1 : 0;
 		}
 	}
 	decode_fec = opvt->decode_fec_incoming;
@@ -430,7 +429,7 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 		decode_fec = 0;
 		SAFE_LAST_DURATION(opvt, pvt, frame_size);
 		if (frame_size <= 0) {
-			opvt->previous_lost = 1;
+			opvt->previous_lost = 0;
 			return 0;
 		}
 		dst = pvt->outbuf.i16 + (pvt->samples * opvt->channels);
@@ -443,7 +442,9 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 			pvt->samples += status;
 			pvt->datalen += status * opvt->channels * sizeof(int16_t);
 		}
-		opvt->previous_lost = (frame_lost || status < 0);
+		/* Already concealed immediately; clear previous_lost so a mid-call
+		 * SDP switch enabling FEC on the next packet will not conceal twice. */
+		opvt->previous_lost = 0;
 		return 0;
 	}
 
@@ -531,36 +532,34 @@ static void lintoopus_destroy(struct ast_trans_pvt *arg)
 {
 	struct opus_coder_pvt *opvt = arg->pvt;
 
-	ast_atomic_fetchadd_int(&usage.translators, -1);
+	if (opvt && opvt->opus) {
+		opus_encoder_destroy(opvt->opus);
+		opvt->opus = NULL;
 
-	if (!opvt || !opvt->opus) {
-		return;
+		ast_atomic_fetchadd_int(&usage.encoders, -1);
+
+		ast_debug(3, "Destroyed encoder #%d (%d->opus)\n", opvt->id, opvt->sampling_rate);
 	}
 
-	opus_encoder_destroy(opvt->opus);
-	opvt->opus = NULL;
-
-	ast_atomic_fetchadd_int(&usage.encoders, -1);
-
-	ast_debug(3, "Destroyed encoder #%d (%d->opus)\n", opvt->id, opvt->sampling_rate);
+	/* Decrement last with seq-cst ordering so unload_module() cannot return
+	 * and trigger dlclose() while this thread is still running inside destroy(). */
+	__atomic_fetch_sub(&usage.translators, 1, __ATOMIC_SEQ_CST);
 }
 
 static void opustolin_destroy(struct ast_trans_pvt *arg)
 {
 	struct opus_coder_pvt *opvt = arg->pvt;
 
-	ast_atomic_fetchadd_int(&usage.translators, -1);
+	if (opvt && opvt->opus) {
+		opus_decoder_destroy(opvt->opus);
+		opvt->opus = NULL;
 
-	if (!opvt || !opvt->opus) {
-		return;
+		ast_atomic_fetchadd_int(&usage.decoders, -1);
+
+		ast_debug(3, "Destroyed decoder #%d (opus->%d)\n", opvt->id, opvt->sampling_rate);
 	}
 
-	opus_decoder_destroy(opvt->opus);
-	opvt->opus = NULL;
-
-	ast_atomic_fetchadd_int(&usage.decoders, -1);
-
-	ast_debug(3, "Destroyed decoder #%d (opus->%d)\n", opvt->id, opvt->sampling_rate);
+	__atomic_fetch_sub(&usage.translators, 1, __ATOMIC_SEQ_CST);
 }
 
 static char *handle_cli_opus_show(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
@@ -876,7 +875,7 @@ static int unload_module(void)
 	 * "module unload -f" ignores the module use count. Refuse here, so that the
 	 * core does not unmap code that active calls are still running.
 	 */
-	active = ast_atomic_fetchadd_int(&usage.translators, 0);
+	active = __atomic_load_n(&usage.translators, __ATOMIC_SEQ_CST);
 	if (active > 0) {
 		ast_log(LOG_WARNING, "Refusing to unload: %d Opus translators are in use\n", active);
 		return -1;
@@ -887,7 +886,7 @@ static int unload_module(void)
 	}
 
 	/* No new translator can start now; check for one that started meanwhile */
-	active = ast_atomic_fetchadd_int(&usage.translators, 0);
+	active = __atomic_load_n(&usage.translators, __ATOMIC_SEQ_CST);
 	if (active > 0) {
 		ast_log(LOG_WARNING, "Aborting unload: %d Opus translators started meanwhile\n", active);
 		for (i = 0; i < ARRAY_LEN(opus_translators); i++) {
@@ -953,4 +952,5 @@ AST_MODULE_INFO(ASTERISK_GPL_KEY, AST_MODFLAG_DEFAULT, "Opus Coder/Decoder",
 	.load = load_module,
 	.unload = unload_module,
 	.reload = reload,
+	.requires = "res_format_attr_opus",
 	);
