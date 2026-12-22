@@ -73,6 +73,7 @@ static struct codec_usage {
 	int decoder_id;
 	int encoders;
 	int decoders;
+	int translators; /* includes decoders still waiting for their first packet */
 } usage;
 
 /*
@@ -211,7 +212,12 @@ static int opus_decoder_construct(struct ast_trans_pvt *pvt, struct ast_frame *f
 /* Translator callbacks */
 static int lintoopus_new(struct ast_trans_pvt *pvt)
 {
-	return opus_encoder_construct(pvt, pvt->t->src_codec.sample_rate);
+	if (opus_encoder_construct(pvt, pvt->t->src_codec.sample_rate)) {
+		return -1;
+	}
+	ast_atomic_fetchadd_int(&usage.translators, +1);
+
+	return 0;
 }
 
 static int opustolin_new(struct ast_trans_pvt *pvt)
@@ -220,6 +226,7 @@ static int opustolin_new(struct ast_trans_pvt *pvt)
 
 	opvt->previous_lost = 0; /* we are new and have not lost anything */
 	opvt->inited = 0; /* we do not know the "sprop" values, yet */
+	ast_atomic_fetchadd_int(&usage.translators, +1);
 
 	return 0;
 }
@@ -534,6 +541,8 @@ static void lintoopus_destroy(struct ast_trans_pvt *arg)
 {
 	struct opus_coder_pvt *opvt = arg->pvt;
 
+	ast_atomic_fetchadd_int(&usage.translators, -1);
+
 	if (!opvt || !opvt->opus) {
 		return;
 	}
@@ -549,6 +558,8 @@ static void lintoopus_destroy(struct ast_trans_pvt *arg)
 static void opustolin_destroy(struct ast_trans_pvt *arg)
 {
 	struct opus_coder_pvt *opvt = arg->pvt;
+
+	ast_atomic_fetchadd_int(&usage.translators, -1);
 
 	if (!opvt || !opvt->opus) {
 		return;
@@ -867,13 +878,36 @@ static struct ast_translator * const opus_translators[] = {
 static int unload_module(void)
 {
 	int res = 0;
+	int active;
 	size_t i;
 
-	ast_cli_unregister_multiple(cli, ARRAY_LEN(cli));
+	/*
+	 * "module unload -f" ignores the module use count. Refuse here, so that the
+	 * core does not unmap code that active calls are still running.
+	 */
+	active = ast_atomic_fetchadd_int(&usage.translators, 0);
+	if (active > 0) {
+		ast_log(LOG_WARNING, "Refusing to unload: %d Opus translators are in use\n", active);
+		return -1;
+	}
 
 	for (i = 0; i < ARRAY_LEN(opus_translators); i++) {
 		res |= ast_unregister_translator(opus_translators[i]);
 	}
+
+	/* No new translator can start now; check for one that started meanwhile */
+	active = ast_atomic_fetchadd_int(&usage.translators, 0);
+	if (active > 0) {
+		ast_log(LOG_WARNING, "Aborting unload: %d Opus translators started meanwhile\n", active);
+		for (i = 0; i < ARRAY_LEN(opus_translators); i++) {
+			if (ast_register_translator(opus_translators[i])) {
+				ast_log(LOG_ERROR, "Failed to register translator '%s' again\n", opus_translators[i]->name);
+			}
+		}
+		return -1;
+	}
+
+	ast_cli_unregister_multiple(cli, ARRAY_LEN(cli));
 
 	if (opus_codec) {
 		opus_codec->samples_count = opus_samples_previous;
