@@ -64,6 +64,7 @@ ASTERISK_FILE_VERSION(__FILE__, "$Revision: $")
 #define	MAX_CHANNELS	2
 #define	OPUS_SAMPLES	960
 #define	MAX_PLC_RUN	50	/* conceal at most 50 lost frames in a row */
+#define	FEC_LOSS_PERC	10	/* libopus emits no FEC at all while this is 0 */
 
 /* Sample frame data */
 #include "asterisk/slin.h"
@@ -163,6 +164,12 @@ static int opus_encoder_construct(struct ast_trans_pvt *pvt, int sampling_rate)
 	status = opus_encoder_ctl(opvt->opus, OPUS_SET_INBAND_FEC(fec));
 	if (status != OPUS_OK) {
 		ast_log(LOG_WARNING, "Failed to set Opus encoder FEC (%d): %s\n", (int) fec, opus_strerror(status));
+	}
+	if (fec) {
+		status = opus_encoder_ctl(opvt->opus, OPUS_SET_PACKET_LOSS_PERC(FEC_LOSS_PERC));
+		if (status != OPUS_OK) {
+			ast_log(LOG_WARNING, "Failed to set Opus encoder expected loss: %s\n", opus_strerror(status));
+		}
 	}
 	status = opus_encoder_ctl(opvt->opus, OPUS_SET_DTX(dtx));
 	if (status != OPUS_OK) {
