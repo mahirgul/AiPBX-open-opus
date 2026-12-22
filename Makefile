@@ -3,6 +3,10 @@ CFLAGS  ?= -O2 -Wall -Wextra -Wno-unused-parameter -fPIC -DAST_MODULE_SELF_SYM=_
 LDFLAGS ?= -shared
 LIBS    ?= -lopus
 
+# Do not depend on the hardening defaults of the distribution's compiler
+HARDEN_CFLAGS  := -fstack-protector-strong
+HARDEN_LDFLAGS := -Wl,-z,relro,-z,now
+
 AST_INC ?= /usr/include
 MOD_DIR ?= /usr/lib/x86_64-linux-gnu/asterisk/modules
 
@@ -14,7 +18,7 @@ SRC     := codecs/codec_opus_open_source.c
 all: $(TARGET)
 
 $(TARGET): $(SRC) codecs/ex_opus.h
-	$(CC) $(CFLAGS) -I$(AST_INC) -Icodecs $(SRC) -o $(TARGET) $(LDFLAGS) $(LIBS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -I$(AST_INC) -Icodecs $(SRC) -o $(TARGET) $(LDFLAGS) $(HARDEN_LDFLAGS) $(LIBS)
 
 install: $(TARGET)
 	install -m 0644 $(TARGET) $(MOD_DIR)/$(TARGET)
