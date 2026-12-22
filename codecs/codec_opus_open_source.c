@@ -63,6 +63,7 @@ ASTERISK_FILE_VERSION(__FILE__, "$Revision: $")
 #define	BUFFER_SAMPLES	5760
 #define	MAX_CHANNELS	2
 #define	OPUS_SAMPLES	960
+#define	MAX_PLC_RUN	50	/* conceal at most 50 lost frames in a row */
 
 /* Sample frame data */
 #include "asterisk/slin.h"
@@ -95,6 +96,7 @@ struct opus_coder_pvt {
 	int channels;
 	int decode_fec_incoming;
 	int previous_lost;
+	int lost_run;
 };
 
 struct opus_attr {
@@ -372,6 +374,21 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 		} \
 	} while (0)
 
+	/*
+	 * Debian/Ubuntu Asterisk (2016_opus_plc.patch) asks for one lost frame per
+	 * missing RTP sequence number, so a jump to a new stream can request up to
+	 * 32767 of them at once. Jitter buffer interpolation frames have no sequence
+	 * number, are paced in real time, and must keep comfort noise going.
+	 */
+	if (!frame_lost) {
+		opvt->lost_run = 0;
+	} else if (f->seqno) {
+		if (opvt->lost_run >= MAX_PLC_RUN) {
+			return 0;
+		}
+		opvt->lost_run++;
+	}
+
 	/* Case 1 and 2 */
 	if (frame_lost && opvt->previous_lost) {
 		decode_fec = 0; /* = do PLC */
@@ -422,8 +439,8 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 		return 0;
 	}
 
-	/* Case 5 and 6 */
-	if (!opvt->previous_lost) { /* !frame_lost */
+	/* Case 5, 6 and 7: without FEC a lost frame was already concealed when it was reported */
+	if (!opvt->previous_lost || !decode_fec) { /* !frame_lost */
 		int remaining = max_out_samples - pvt->samples;
 		decode_fec = 0;
 		frame_size = BUFFER_SAMPLES / opvt->multiplier; /* parse everything */
@@ -448,46 +465,12 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 					pvt->datalen += status * opvt->channels * sizeof(int16_t);
 				}
 			}
-			opvt->previous_lost = 1;
+			opvt->previous_lost = 0; /* already concealed */
 		} else {
 			pvt->samples += status;
 			pvt->datalen += status * opvt->channels * sizeof(int16_t);
 			opvt->previous_lost = 0;
 		}
-		return 0;
-	}
-
-	/* Case 7 */
-	if (!decode_fec) { /* 0 < f->datalen && opvt->previous_lost */
-		int remaining;
-		decode_fec = 0;
-		SAFE_LAST_DURATION(opvt, pvt, frame_size);
-		if (frame_size > 0) {
-			dst = pvt->outbuf.i16 + (pvt->samples * opvt->channels);
-			status = opus_decode(opvt->opus, NULL, 0, dst, frame_size, 0);
-			if (status > 0) {
-				pvt->samples += status;
-				pvt->datalen += status * opvt->channels * sizeof(int16_t);
-			}
-		}
-		remaining = max_out_samples - pvt->samples;
-		frame_size = BUFFER_SAMPLES / opvt->multiplier;
-		if (frame_size > remaining) {
-			frame_size = remaining;
-		}
-		if (frame_size <= 0) {
-			opvt->previous_lost = 0;
-			return 0;
-		}
-		dst = pvt->outbuf.i16 + (pvt->samples * opvt->channels);
-		status = opus_decode(opvt->opus, f->data.ptr, f->datalen, dst, frame_size, 0);
-		if (status < 0) {
-			ast_debug(1, "Opus decode error after PLC: %s\n", opus_strerror(status));
-		} else {
-			pvt->samples += status;
-			pvt->datalen += status * opvt->channels * sizeof(int16_t);
-		}
-		opvt->previous_lost = (status < 0);
 		return 0;
 	}
 
@@ -842,7 +825,8 @@ static int opus_samples(struct ast_frame *frame)
 	}
 
 	samples = opus_packet_get_nb_samples(frame->data.ptr, frame->datalen, sampling_rate);
-	return samples > 0 ? samples : 0;
+	/* Unparsable packet: report 20 ms, so the core does not log a warning per packet */
+	return samples > 0 ? samples : OPUS_SAMPLES;
 }
 
 static int reload(void)
