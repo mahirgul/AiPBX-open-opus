@@ -365,11 +365,68 @@ static void test_unload_refused_while_active(void)
 	assert(unload_module() == 0);
 }
 
+static void test_multirate_8_to_48khz_roundtrip_and_guards(void)
+{
+	struct {
+		struct ast_translator *enc;
+		struct ast_translator *dec;
+		int rate;
+	} pairs[5] = {
+		{ &lintoopus,   &opustolin,   8000  },
+		{ &lin12toopus, &opustolin12, 12000 },
+		{ &lin16toopus, &opustolin16, 16000 },
+		{ &lin24toopus, &opustolin24, 24000 },
+		{ &lin48toopus, &opustolin48, 48000 },
+	};
+	struct test_opus_fmt fmt = { .maxbitrate = 64000, .maxplayrate = 48000, .cbr = 0, .fec = 1, .dtx = 1 };
+	size_t p;
+
+	for (p = 0; p < 5; p++) {
+		int n = pairs[p].rate / 50;
+		int16_t pcm[960];
+		struct ast_frame in = { 0 };
+		struct ast_frame *pkt;
+		struct ast_trans_pvt *enc = make_pvt(pairs[p].enc, &fmt);
+		struct ast_trans_pvt *dec = make_pvt(pairs[p].dec, &fmt);
+		int k;
+
+		for (k = 0; k < n; k++) {
+			pcm[k] = (int16_t)(10000.0 * sin(2.0 * 3.14159265358979323846 * 440.0 * (double)k / (double)pairs[p].rate));
+		}
+		in.frametype = AST_FRAME_VOICE;
+		in.data.ptr = pcm;
+		in.samples = n;
+		in.datalen = n * (int)sizeof(int16_t);
+
+		assert(pairs[p].enc->framein(enc, &in) == 0);
+		pkt = pairs[p].enc->frameout(enc);
+		assert(pkt != NULL && pkt->datalen > 0);
+		pkt->subclass.format = (struct ast_format *)&fmt;
+
+		dec->samples = 0;
+		dec->datalen = 0;
+		assert(pairs[p].dec->framein(dec, pkt) == 0);
+		assert(dec->samples == n);
+
+		/* Defensive NULL & negative pvt->samples guards must fail safely without OOB */
+		assert(pairs[p].enc->framein(NULL, &in) == -1);
+		assert(pairs[p].dec->framein(NULL, pkt) == -1);
+		dec->samples = -1;
+		assert(pairs[p].dec->framein(dec, pkt) == -1);
+		dec->samples = 0;
+
+		free_frame_list(pkt);
+		destroy_pvt(dec);
+		destroy_pvt(enc);
+	}
+}
+
 int main(void)
 {
 	test_encode_fec_and_510k_bitrate();
 	test_no_double_plc_and_fec_flip();
 	test_plc_run_cap_and_corrupt_packet();
+	test_multirate_8_to_48khz_roundtrip_and_guards();
 	test_unload_refused_while_active();
 	printf("All AiPBX-open-opus ASan+UBSan tests passed.\n");
 	return 0;
