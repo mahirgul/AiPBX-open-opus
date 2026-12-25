@@ -56,6 +56,7 @@ ASTERISK_FILE_VERSION(__FILE__, "$Revision: $")
 #include "asterisk/translate.h"         /* for ast_trans_pvt, etc */
 #include "asterisk/utils.h"             /* for ARRAY_LEN */
 
+#include <inttypes.h>
 #include <opus/opus.h>
 
 #include "asterisk/opus.h"              /* for CODEC_OPUS_DEFAULT_* */
@@ -71,8 +72,8 @@ ASTERISK_FILE_VERSION(__FILE__, "$Revision: $")
 #include "ex_opus.h"
 
 static struct codec_usage {
-	int encoder_id;
-	int decoder_id;
+	uint64_t encoder_id;
+	uint64_t decoder_id;
 	int encoders;
 	int decoders;
 	int translators; /* includes decoders still waiting for their first packet */
@@ -91,7 +92,7 @@ struct opus_coder_pvt {
 	void *opus;	/* May be encoder or decoder */
 	int sampling_rate;
 	int multiplier;
-	int id;
+	uint64_t id;
 	int16_t buf[BUFFER_SAMPLES];
 	int framesize;
 	int inited;
@@ -178,11 +179,11 @@ static int opus_encoder_construct(struct ast_trans_pvt *pvt, int sampling_rate)
 	opvt->sampling_rate = sampling_rate;
 	opvt->multiplier = 48000 / sampling_rate;
 	opvt->framesize = sampling_rate / 50;
-	opvt->id = ast_atomic_fetchadd_int(&usage.encoder_id, 1) + 1;
+	opvt->id = __atomic_fetch_add(&usage.encoder_id, 1, __ATOMIC_RELAXED) + 1;
 
 	ast_atomic_fetchadd_int(&usage.encoders, +1);
 
-	ast_debug(3, "Created encoder #%d (%d -> opus)\n", opvt->id, sampling_rate);
+	ast_debug(3, "Created encoder #%" PRIu64 " (%d -> opus)\n", opvt->id, sampling_rate);
 
 	return 0;
 }
@@ -207,11 +208,11 @@ static int opus_decoder_construct(struct ast_trans_pvt *pvt, struct ast_frame *f
 		return -1;
 	}
 
-	opvt->id = ast_atomic_fetchadd_int(&usage.decoder_id, 1) + 1;
+	opvt->id = __atomic_fetch_add(&usage.decoder_id, 1, __ATOMIC_RELAXED) + 1;
 
 	ast_atomic_fetchadd_int(&usage.decoders, +1);
 
-	ast_debug(3, "Created decoder #%d (opus -> %d)\n", opvt->id, opvt->sampling_rate);
+	ast_debug(3, "Created decoder #%" PRIu64 " (opus -> %d)\n", opvt->id, opvt->sampling_rate);
 
 	return 0;
 }
@@ -219,10 +220,11 @@ static int opus_decoder_construct(struct ast_trans_pvt *pvt, struct ast_frame *f
 /* Translator callbacks */
 static int lintoopus_new(struct ast_trans_pvt *pvt)
 {
+	__atomic_fetch_add(&usage.translators, 1, __ATOMIC_SEQ_CST);
 	if (opus_encoder_construct(pvt, pvt->t->src_codec.sample_rate)) {
+		__atomic_fetch_sub(&usage.translators, 1, __ATOMIC_SEQ_CST);
 		return -1;
 	}
-	__atomic_fetch_add(&usage.translators, 1, __ATOMIC_SEQ_CST);
 
 	return 0;
 }
@@ -241,7 +243,12 @@ static int opustolin_new(struct ast_trans_pvt *pvt)
 
 static int lintoopus_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 {
-	struct opus_coder_pvt *opvt = pvt->pvt;
+	struct opus_coder_pvt *opvt;
+
+	if (!pvt || !pvt->pvt || !f) {
+		return -1;
+	}
+	opvt = pvt->pvt;
 
 	if (!f->data.ptr || f->datalen <= 0 || f->samples <= 0) {
 		return 0;
@@ -262,10 +269,18 @@ static int lintoopus_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 
 static struct ast_frame *lintoopus_frameout(struct ast_trans_pvt *pvt)
 {
-	struct opus_coder_pvt *opvt = pvt->pvt;
+	struct opus_coder_pvt *opvt;
 	struct ast_frame *result = NULL;
 	struct ast_frame *last = NULL;
 	int samples = 0; /* output samples */
+
+	if (!pvt || !pvt->pvt) {
+		return NULL;
+	}
+	opvt = pvt->pvt;
+	if (!opvt->opus || opvt->framesize <= 0) {
+		return NULL;
+	}
 
 	while (pvt->samples >= opvt->framesize) {
 		/* status is either error or output bytes */
@@ -306,14 +321,20 @@ static struct ast_frame *lintoopus_frameout(struct ast_trans_pvt *pvt)
 
 static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 {
-	struct opus_coder_pvt *opvt = pvt->pvt;
-	const int frame_lost = (f->datalen <= 0 || !f->data.ptr);
+	struct opus_coder_pvt *opvt;
+	int frame_lost;
 	int decode_fec;
 	int frame_size;
 	opus_int16 *dst;
 	opus_int32 len;
 	unsigned char *src;
 	int status;
+
+	if (!pvt || !pvt->pvt || !pvt->t || !f) {
+		return -1;
+	}
+	opvt = pvt->pvt;
+	frame_lost = (f->datalen <= 0 || !f->data.ptr);
 
 	if (!opvt->inited && frame_lost) {
 		return 0; /* we cannot start without data */
@@ -373,14 +394,21 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 	 * <https://www.google.de/search?q=site:lists.xiph.org+opus>.
 	 */
 
-	/* Helper: safe last-packet duration for PLC/FEC, never 0 or > remaining buffer */
+	/* Helper: safe last-packet duration for PLC/FEC, never <=0, >60 ms, or > remaining buffer */
 	const int max_out_samples = pvt->t->buffer_samples;
+	if (pvt->samples < 0 || pvt->samples > max_out_samples) {
+		return -1;
+	}
 	#define SAFE_LAST_DURATION(opvt_p, pvt_p, out_var) do { \
 		int _rem = max_out_samples - (pvt_p)->samples; \
 		int _def = (opvt_p)->sampling_rate / 50; \
+		int _cap = _def * 3; /* cap PLC/FEC synthesis to 60 ms per frame */ \
 		(out_var) = 0; \
 		if (opus_decoder_ctl((opvt_p)->opus, OPUS_GET_LAST_PACKET_DURATION(&(out_var))) != OPUS_OK || (out_var) <= 0) { \
 			(out_var) = _def; \
+		} \
+		if ((out_var) > _cap) { \
+			(out_var) = _cap; \
 		} \
 		if ((out_var) > _rem) { \
 			(out_var) = _rem; \
@@ -538,7 +566,7 @@ static void lintoopus_destroy(struct ast_trans_pvt *arg)
 
 		ast_atomic_fetchadd_int(&usage.encoders, -1);
 
-		ast_debug(3, "Destroyed encoder #%d (%d->opus)\n", opvt->id, opvt->sampling_rate);
+		ast_debug(3, "Destroyed encoder #%" PRIu64 " (%d->opus)\n", opvt->id, opvt->sampling_rate);
 	}
 
 	/* Decrement last with seq-cst ordering so unload_module() cannot return
@@ -556,7 +584,7 @@ static void opustolin_destroy(struct ast_trans_pvt *arg)
 
 		ast_atomic_fetchadd_int(&usage.decoders, -1);
 
-		ast_debug(3, "Destroyed decoder #%d (opus->%d)\n", opvt->id, opvt->sampling_rate);
+		ast_debug(3, "Destroyed decoder #%" PRIu64 " (opus->%d)\n", opvt->id, opvt->sampling_rate);
 	}
 
 	__atomic_fetch_sub(&usage.translators, 1, __ATOMIC_SEQ_CST);
@@ -900,7 +928,7 @@ static int unload_module(void)
 	ast_cli_unregister_multiple(cli, ARRAY_LEN(cli));
 
 	if (opus_codec) {
-		opus_codec->samples_count = opus_samples_previous;
+		__atomic_store_n(&opus_codec->samples_count, opus_samples_previous, __ATOMIC_RELEASE);
 		ao2_ref(opus_codec, -1);
 		opus_codec = NULL;
 	}
@@ -918,8 +946,8 @@ static int load_module(void)
 		ast_log(LOG_ERROR, "Failed to look up Opus codec descriptor\n");
 		return AST_MODULE_LOAD_DECLINE;
 	}
-	opus_samples_previous = opus_codec->samples_count;
-	opus_codec->samples_count = opus_samples;
+	opus_samples_previous = __atomic_load_n(&opus_codec->samples_count, __ATOMIC_ACQUIRE);
+	__atomic_store_n(&opus_codec->samples_count, opus_samples, __ATOMIC_RELEASE);
 
 	for (i = 0; i < ARRAY_LEN(opus_translators); i++) {
 		if (ast_register_translator(opus_translators[i])) {
@@ -941,7 +969,7 @@ rollback:
 		ast_unregister_translator(opus_translators[i - 1]);
 	}
 	if (opus_codec) {
-		opus_codec->samples_count = opus_samples_previous;
+		__atomic_store_n(&opus_codec->samples_count, opus_samples_previous, __ATOMIC_RELEASE);
 		ao2_ref(opus_codec, -1);
 		opus_codec = NULL;
 	}
